@@ -198,6 +198,101 @@ def scenario_reconnect_fence(api: Api) -> None:
     )
 
 
+def scenario_reconnect_history(api: Api, connections: int, extra_notes: int) -> dict[str, Any]:
+    """Reconnect with identical pending restores but a much larger history."""
+
+    api.post("/api/reset")
+    api.post("/api/keyboards/1/transpose", {"transpose": 0})
+    # Historical performance commands that stay effective.  Plenty of connects
+    # and disconnects are added too, to vary the connection count independently.
+    for i in range(extra_notes):
+        note = 30 + (i % 40)
+        api.post("/api/keyboards/1/press", {"note": note})
+        api.post("/api/keyboards/1/release", {"note": note})
+    for _ in range(connections):
+        api.post("/api/source/disconnect")
+        api.post("/api/source/reconnect")
+
+    # Exactly one pitch should be restored, whatever the history size.
+    api.post("/api/keyboards/2/press", {"note": 72})
+    api.post("/api/source/disconnect")
+    # Exactly two commands fail immediately while disconnected.
+    api.post("/api/keyboards/1/press", {"note": 60})
+    api.post("/api/keyboards/1/release", {"note": 60})
+    result = api.post("/api/source/reconnect")
+    check([c["pitch"] for c in result["snapshot_note_on"]] == [72],
+          "两种历史规模都只补回 1 个仍应响的音高", result)
+    check(result["superseded_count"] == 2,
+          "两种历史规模都有 2 条断开期间的即时指令被取代", result)
+    return result
+
+
+def scenario_reconnect_cost(api: Api) -> None:
+    section("场景 6：待补音数相同时，重连访问量与历史连接数/指令数无关")
+    small = scenario_reconnect_history(api, connections=0, extra_notes=0)
+    large = scenario_reconnect_history(api, connections=80, extra_notes=4000)
+    small_work = small["reconnect_work"]
+    large_work = large["reconnect_work"]
+    print(
+        "  小历史：commands={commands} connections={connections} "
+        "commands_scanned={commands_scanned} connections_scanned={connections_scanned}".format(**small_work)
+    )
+    print(
+        "  大历史：commands={commands} connections={connections} "
+        "commands_scanned={commands_scanned} connections_scanned={connections_scanned}".format(**large_work)
+    )
+    check(large_work["commands"] > small_work["commands"],
+          "大历史确实积累了几千条指令", large_work)
+    check(large_work["connections"] > small_work["connections"],
+          "大历史确实积累了几十条连接", large_work)
+    check(large_work["commands_scanned"] == small_work["commands_scanned"] == 0,
+          "重连不扫描任何历史指令记录", (small_work, large_work))
+    check(large_work["connections_scanned"] == small_work["connections_scanned"] == 0,
+          "重连不扫描任何历史连接记录", (small_work, large_work))
+
+
+def scenario_disconnected_play_then_reconnect(api: Api) -> None:
+    section("场景 5：断开时弹奏、重连、查指令；superseded_reconnect 立即出现")
+    api.post("/api/reset")
+    api.post("/api/keyboards/1/press", {"note": 60})
+    api.post("/api/source/disconnect")
+    api.post("/api/keyboards/1/press", {"note": 64})
+    api.post("/api/keyboards/1/release", {"note": 64})
+    api.post("/api/keyboards/1/release", {"note": 60})
+
+    before = api.get("/api/source/commands?all=true")
+    check([c["status"] for c in before["commands"]]
+          == ["effective", "disconnected", "disconnected", "disconnected"],
+          "重连前：断开期间的指令标为 disconnected", before)
+
+    reconnected = api.post("/api/source/reconnect")
+    check(reconnected["connection_id"] == "conn-2", "重连建立 conn-2", reconnected)
+    check(reconnected["superseded_count"] == 3, "重连报告 3 条被取代", reconnected)
+
+    after = api.get("/api/source/commands?all=true")
+    check(
+        [(c["seq"], c["status"]) for c in after["commands"]]
+        == [
+            (1, "effective"),
+            (2, "superseded_reconnect"),
+            (3, "superseded_reconnect"),
+            (4, "superseded_reconnect"),
+        ],
+        "重连一生效，原 disconnected 记录查询即显示 superseded_reconnect",
+        after,
+    )
+    check([c["seq"] for c in after["commands"]] == [c["seq"] for c in before["commands"]],
+          "编号保持原样", after)
+    check([c["created_at"] for c in after["commands"]]
+          == [c["created_at"] for c in before["commands"]],
+          "时间保持原样", after)
+    check(after["snapshot_status"]["superseded_reconnect_count"] == 3
+          and after["snapshot_status"]["connection_no"] == 2,
+          "查询结果标注了本次快照的代数", after)
+    check(api.get("/api/source/commands")["count"] == 1,
+          "默认只查生效指令时不含 superseded_reconnect", after)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run key API scenarios against the MIDI drill service.")
     parser.add_argument("--base-url", default=os.getenv("API_BASE_URL", "http://127.0.0.1:8000"))
@@ -211,12 +306,15 @@ def main() -> int:
         scenario_reference_count_and_range(api)
         scenario_hold_order(api)
         scenario_reconnect_fence(api)
+        scenario_disconnected_play_then_reconnect(api)
+        scenario_reconnect_cost(api)
     except (AssertionError, urllib.error.URLError) as exc:
         print(f"\n❌ 演示/试跑失败：{exc}", file=sys.stderr)
         return 1
 
     print("\n" + "#" * 78)
-    print("🎉 全部关键操作试跑通过：固定映射、引用计数、超范围静音、保序放行、重连快照和旧连接栅栏。")
+    print("🎉 全部关键操作试跑通过：固定映射、引用计数、超范围静音、保序放行、重连快照、"
+          "旧连接栅栏、superseded_reconnect 查询，以及重连访问量与历史规模无关。")
     print("#" * 78)
     return 0
 

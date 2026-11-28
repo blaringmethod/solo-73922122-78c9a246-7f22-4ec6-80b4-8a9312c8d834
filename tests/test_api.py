@@ -114,6 +114,92 @@ class MidiDrillApiTests(unittest.TestCase):
             ],
         )
 
+    def test_disconnected_commands_are_superseded_immediately_after_reconnect(self) -> None:
+        self.client.post("/api/keyboards/1/press", json={"note": 60})
+        self.client.post("/api/source/disconnect")
+        self.client.post("/api/keyboards/1/press", json={"note": 64})
+        self.client.post("/api/keyboards/1/release", json={"note": 64})
+        self.client.post("/api/keyboards/1/release", json={"note": 60})
+
+        # Before the reconnect the immediate failures are plain disconnected.
+        before = self.client.get("/api/source/commands?all=true").json()["commands"]
+        self.assertEqual(
+            [c["status"] for c in before],
+            ["effective", "disconnected", "disconnected", "disconnected"],
+        )
+
+        reconnected = self.client.post("/api/source/reconnect").json()
+        self.assertEqual(reconnected["connection_id"], "conn-2")
+        self.assertEqual(reconnected["superseded_count"], 3)
+        self.assertEqual(reconnected["restored_pitches"], [])
+
+        after = self.client.get("/api/source/commands?all=true").json()
+        self.assertEqual(
+            [(c["seq"], c["status"]) for c in after["commands"]],
+            [
+                (1, "effective"),
+                (2, "superseded_reconnect"),
+                (3, "superseded_reconnect"),
+                (4, "superseded_reconnect"),
+            ],
+        )
+        self.assertEqual(after["connection_revision"], 2)
+        self.assertEqual(after["snapshot_status"]["superseded_reconnect_count"], 3)
+        # Effective-only queries do not show the superseded records.
+        self.assertEqual(
+            [c["seq"] for c in self.client.get("/api/source/commands").json()["commands"]],
+            [1],
+        )
+
+    def test_old_held_commands_can_be_released_by_name_only_as_stale(self) -> None:
+        self.client.post("/api/gate/hold-next")
+        self.client.post("/api/keyboards/1/press", json={"note": 60})
+        self.client.post("/api/source/disconnect")
+        self.client.post("/api/source/reconnect")
+
+        # The old conn-1 held command stays queued after the reconnect.
+        gate = self.client.get("/api/gate").json()
+        self.assertEqual(gate["held_by_connection"], {"1": 1})
+        named = self.client.post("/api/gate/release", json={"connection_id": "conn-1"}).json()
+        self.assertEqual(named["delivered_count"], 0)
+        self.assertEqual(named["rejected_count"], 1)
+        self.assertEqual(named["rejected"][0]["status"], "rejected_stale")
+        self.assertEqual(named["rejected"][0]["seq"], 1)
+        self.assertEqual(self.client.get("/api/source/pitches").json()["pitches"], [60])
+
+    def test_reconnect_work_does_not_grow_with_history(self) -> None:
+        def run(history_pairs: int, prior_connections: int) -> dict:
+            self.client.post("/api/reset")
+            for i in range(history_pairs):
+                transposed = (i % 40) - 20
+                self.client.post(
+                    "/api/keyboards/1/transpose", json={"transpose": transposed}
+                )
+                self.client.post("/api/keyboards/1/press", json={"note": 60})
+                self.client.post("/api/keyboards/1/release", json={"note": 60})
+            self.client.post("/api/keyboards/1/transpose", json={"transpose": 0})
+            for _ in range(prior_connections):
+                self.client.post("/api/source/disconnect")
+                self.client.post("/api/source/reconnect")
+            self.client.post("/api/keyboards/1/press", json={"note": 72})
+            self.client.post("/api/source/disconnect")
+            # Exactly two immediate failures while disconnected.
+            self.client.post("/api/keyboards/2/press", json={"note": 48})
+            self.client.post("/api/keyboards/2/release", json={"note": 48})
+            result = self.client.post("/api/source/reconnect").json()
+            self.assertEqual([c["pitch"] for c in result["snapshot_note_on"]], [72])
+            self.assertEqual(result["superseded_count"], 2)
+            return result["reconnect_work"]
+
+        small = run(history_pairs=0, prior_connections=0)
+        large = run(history_pairs=800, prior_connections=60)
+        self.assertGreater(large["commands"], small["commands"] + 1500)
+        self.assertGreater(large["connections"], small["connections"] + 50)
+        self.assertEqual(small["commands_scanned"], large["commands_scanned"])
+        self.assertEqual(small["connections_scanned"], large["connections_scanned"])
+        self.assertEqual(large["commands_scanned"], 0)
+        self.assertEqual(large["connections_scanned"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

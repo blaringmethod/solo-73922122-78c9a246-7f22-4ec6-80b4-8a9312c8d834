@@ -15,9 +15,37 @@ app = FastAPI(
     title="Two-Keyboard MIDI Transpose Drill API",
     description=(
         "两把 MIDI 键盘共用本地模拟音源：按下时锁定映射音高、同音高引用计数、"
-        "指令暂扣/顺序放行、连接代际隔离与重连快照恢复。"
+        "指令暂扣/顺序放行、连接代际隔离与重连快照恢复。\n\n"
+        "**断开 → 弹奏 → 重连 → 查指令（可直接在 /docs 用 Try it out 按顺序执行）**\n\n"
+        "1. `POST /api/reset`\n"
+        "2. `POST /api/keyboards/1/press`，body `{\"note\": 60}`\n"
+        "3. `POST /api/source/disconnect`\n"
+        "4. 断开时继续弹：`POST /api/keyboards/1/press` `{\"note\": 64}`、"
+        "`POST /api/keyboards/1/release` `{\"note\": 64}`；这些指令在"
+        "`GET /api/source/commands?all=true` 中为 `disconnected`\n"
+        "5. `POST /api/source/reconnect`；新音源只补回仍按住的 60，返回 "
+        "`snapshot_note_on`、`superseded_count` 与 `reconnect_work`\n"
+        "6. 再查 `GET /api/source/commands?all=true`：原 `disconnected` 记录立即显示为"
+        " `superseded_reconnect`，`seq`、`created_at` 不变；结果中的 "
+        "`snapshot_status.connection_no` / `connection_revision` 标明整份结果属于哪一代连接\n"
+        "7. 若旧连接还有暂扣指令，`POST /api/gate/release` body "
+        "`{\"connection_id\": \"conn-1\"}` 会点名放行，但新音源已连接时只记为 "
+        "`rejected_stale`，不会作用到新连接；`GET /api/gate` 的 "
+        "`old_connection_held_count` 可直接看到旧代仍暂扣的条数\n\n"
+        "重连不再逐条改写历史：`superseded_reconnect` 由连接代数在查询时派生，"
+        "因此待补音数相同时，重连访问量与历史连接数、指令数无关。"
+        "`reconnect_work.commands_scanned` / `connections_scanned` 会报告实际遍历的"
+        "历史记录数（当前恒为 0）。"
     ),
-    version="1.0.0",
+    version="1.1.0",
+    openapi_tags=[
+        {"name": "meta", "description": "服务信息、健康检查与 Swagger 演示入口"},
+        {"name": "state", "description": "完整状态、重置与事件审计"},
+        {"name": "keyboards", "description": "按键、松键与移调（按下时锁定音高）"},
+        {"name": "gate", "description": "暂扣与按原顺序放行、按连接点名放行"},
+        {"name": "source", "description": "模拟音源：断开、重连快照、音高与指令查询"},
+        {"name": "compatibility", "description": "兼容别名端点"},
+    ],
 )
 
 app.add_middleware(

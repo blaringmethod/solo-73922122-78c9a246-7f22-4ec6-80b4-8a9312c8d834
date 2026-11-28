@@ -130,6 +130,32 @@ def now_ts() -> float:
     return round(time.time(), 6)
 
 
+class CountedList(list):
+    """List used for audit history that counts how many *records* are read.
+
+    Appends and ``len()`` are free.  Iterating or indexing counts one per
+    record actually visited.  Reconnect reports the delta, which lets the demo
+    prove that its work does not grow with history size.
+    """
+
+    def __init__(self, *args: Any) -> None:
+        super().__init__(*args)
+        self.records_read = 0
+
+    def __iter__(self):
+        for item in super().__iter__():
+            self.records_read += 1
+            yield item
+
+    def __getitem__(self, index):
+        result = super().__getitem__(index)
+        if isinstance(index, slice):
+            self.records_read += len(result)
+        else:
+            self.records_read += 1
+        return result
+
+
 @dataclass
 class HeldKey:
     uid: str
@@ -164,8 +190,31 @@ class Command:
     source_received_seq: Optional[int] = None
     detail: Optional[str] = None
 
-    def to_dict(self) -> dict[str, Any]:
+    def visible_status(self, current_connection_no: Optional[int]) -> str:
+        """Return the status as observed while ``current_connection_no`` is live.
+
+        A command that failed immediately while disconnected is logically
+        superseded once a newer source connection exists.  The transition is
+        derived from the connection generation instead of rewriting past
+        commands during reconnect, so reconnect work does not grow with the
+        number of historical commands or connections.
+        """
+
+        if (
+            self.status == "disconnected"
+            and self.connection_no is not None
+            and current_connection_no is not None
+            and self.connection_no < current_connection_no
+        ):
+            return "superseded_reconnect"
+        return self.status
+
+    def to_dict(self, current_connection_no: Optional[int] = None) -> dict[str, Any]:
         data = asdict(self)
+        visible = self.visible_status(current_connection_no)
+        if visible != self.status:
+            data["status"] = visible
+            data["superseded_by_reconnect"] = visible == "superseded_reconnect"
         # Convenience aliases for clients expecting event-style fields.
         data["event"] = self.type
         data["command"] = self.type
@@ -173,7 +222,7 @@ class Command:
         data["midi_note"] = self.pitch
         data["midi"] = self.pitch
         data["source_key"] = self.source_note
-        data["effective"] = self.status == "effective"
+        data["effective"] = visible == "effective"
         return data
 
 
@@ -228,12 +277,28 @@ class DrillEngine:
         self.transpose = {"kb1": 0, "kb2": 0}
         self.held: dict[str, HeldKey] = {}
         self.pitch_owners: dict[int, set[str]] = {}
-        self.commands: list[Command] = []
+        self.commands: list[Command] = CountedList()
+        # Held commands indexed by connection generation, so a named release
+        # does not scan the full command history.
+        self.held_by_connection: dict[int, list[Command]] = {}
+        # Performance commands (not snapshot restores) per connection, kept as
+        # a running count so audit views need no history scan.
+        self.performance_counts: dict[int, int] = {}
         self.events: list[dict[str, Any]] = []
-        self.connections: list[dict[str, Any]] = []
+        self.connections: list[dict[str, Any]] = CountedList()
         self.connection_no = 0
         self.current_connection_id: Optional[str] = None
+        self._current_connection_record: Optional[dict[str, Any]] = None
         self.connected = False
+        # Number of commands currently stored as "disconnected".  Newly failing
+        # commands increment it; it is never reset, so it is exactly the count
+        # of commands whose superseded_reconnect view is derived from the
+        # connection generation.  This keeps reconnect O(1) in history size.
+        self.pending_disconnected = 0
+        # Monotonic version of the connection/gate state.  Command queries take
+        # it once so a result never mixes a pre-reconnect and post-reconnect
+        # view, even if a reconnect lands while the response is being built.
+        self.connection_revision = 0
         self.synth: Optional[SimulatedSynth] = None
         self.gate_mode = "direct"  # direct | armed | holding
         self._open_connection(initial=True)
@@ -267,16 +332,15 @@ class DrillEngine:
         self.current_connection_id = connection_id
         self.connected = True
         self.synth = SimulatedSynth(connection_id, self.connection_no)
-        self.connections.append(
-            {
-                "connection_id": connection_id,
-                "connection_no": self.connection_no,
-                "connected": True,
-                "initial": initial,
-                "started_at": self.synth.started_at,
-                "ended_at": None,
-            }
-        )
+        self._current_connection_record = {
+            "connection_id": connection_id,
+            "connection_no": self.connection_no,
+            "connected": True,
+            "initial": initial,
+            "started_at": self.synth.started_at,
+            "ended_at": None,
+        }
+        self.connections.append(self._current_connection_record)
         self._event(
             "source_connected",
             "音源已接入；新音源从静音开始" + ("，随后补回当前应响音高" if restore and not initial else ""),
@@ -303,11 +367,25 @@ class DrillEngine:
         return snapshot
 
     def _close_current_connection_record(self) -> None:
-        for conn in reversed(self.connections):
-            if conn["connection_id"] == self.current_connection_id and conn["connected"]:
-                conn["connected"] = False
-                conn["ended_at"] = now_ts()
-                break
+        current = self._current_connection_record
+        if current is not None and current["connected"]:
+            current["connected"] = False
+            current["ended_at"] = now_ts()
+
+    def _drop_held(self, command: Command) -> None:
+        bucket = self.held_by_connection.get(command.connection_no)
+        if bucket and command in bucket:
+            bucket.remove(command)
+            if not bucket:
+                del self.held_by_connection[command.connection_no]
+
+    def _all_held(self) -> list[Command]:
+        return [
+            command
+            for bucket in self.held_by_connection.values()
+            for command in bucket
+            if command.status == "held"
+        ]
 
     def _new_command(
         self,
@@ -335,19 +413,61 @@ class DrillEngine:
             reason=reason,
         )
         self.commands.append(command)
+        if reason != "reconnect_snapshot" and command.connection_no is not None:
+            self.performance_counts[command.connection_no] = (
+                self.performance_counts.get(command.connection_no, 0) + 1
+            )
         return command
 
+    def _index_held(self, command: Command) -> None:
+        if command.connection_no is None:
+            return
+        self.held_by_connection.setdefault(command.connection_no, []).append(command)
+
+    def _mark_held(self, command: Command, detail: str) -> None:
+        command.status = "held"
+        command.detail = detail
+        self._index_held(command)
+
+    def _mark_disconnected(self, command: Command, detail: str) -> None:
+        if command.status == "held":
+            self._drop_held(command)
+        if command.status != "disconnected":
+            self.pending_disconnected += 1
+        command.status = "disconnected"
+        command.detail = detail
+
     def _deliver(self, command: Command) -> Command:
-        if not self.connected or self.synth is None:
-            command.status = "disconnected"
-            command.detail = "音源未连接，指令未生效"
-            return command
         if command.connection_no != self.connection_no:
-            command.status = "rejected_stale"
-            command.detail = "指令属于已断开的旧连接，不能在新连接生效"
+            # The command was withheld from its own connection and the source
+            # has already moved on.  While the newer source is connected it is
+            # rejected as stale; while disconnected there is no source to fail
+            # against, so it is marked disconnected and becomes superseded on
+            # the next reconnect.
+            if self.connected and self.synth is not None:
+                self._drop_held(command)
+                command.status = "rejected_stale"
+                command.detail = "旧连接仍暂扣的指令已点名放行，但新音源已连接，不能生效"
+            else:
+                self._mark_disconnected(
+                    command,
+                    "音源未连接，指令未生效；重连后标记为 superseded_reconnect",
+                )
+            return command
+        if not self.connected or self.synth is None:
+            self._mark_disconnected(
+                command,
+                "音源未连接，指令未生效；重连后标记为 superseded_reconnect",
+            )
+            return command
+
+        if command.status == "disconnected":
+            # A command that failed while disconnected can never be delivered
+            # later; keep it in the superseded history.
             return command
 
         self.synth.apply(command)
+        self._drop_held(command)
         command.status = "effective"
         command.delivered_at = now_ts()
         command.effective_seq = next(self._effective_seq)
@@ -377,14 +497,14 @@ class DrillEngine:
             # The first command after arming is captured, and the drill stays
             # in holding mode so further playing can be queued too.
             self.gate_mode = "holding"
-            command.status = "held"
-            command.detail = "下一条指令已暂扣；后续指令继续排队，等待手动放行"
+            self._mark_held(command, "下一条指令已暂扣；后续指令继续排队，等待手动放行")
         elif self.gate_mode == "holding":
-            command.status = "held"
-            command.detail = "已暂扣，等待手动放行"
+            self._mark_held(command, "已暂扣，等待手动放行")
         elif not self.connected:
-            command.status = "disconnected"
-            command.detail = "音源已断开；重连会用快照决定应响音，不重放旧连接指令"
+            self._mark_disconnected(
+                command,
+                "音源已断开；重连会用快照决定应响音，不重放旧连接指令",
+            )
         else:
             self._deliver(command)
         return command
@@ -530,7 +650,7 @@ class DrillEngine:
                 "note_on_created": note_on_created,
                 "voice_started": note_on_created and command is not None and command.status == "effective",
                 "source_audible_now": in_range and pitch in source_pitches,
-                "command": command.to_dict() if command else None,
+                "command": command.to_dict(self.connection_no) if command else None,
                 "held_key": held.to_dict(),
             }
 
@@ -587,7 +707,7 @@ class DrillEngine:
                 and command.status == "effective"
                 and held.pitch not in source_pitches,
                 "source_audible_now": held.pitch in source_pitches if held.pitch is not None else False,
-                "command": command.to_dict() if command else None,
+                "command": command.to_dict(self.connection_no) if command else None,
             }
 
     # ------------------------------------------------------------------
@@ -606,16 +726,32 @@ class DrillEngine:
             return self.gate_state()
 
     def gate_state(self) -> dict[str, Any]:
-        held = [c.to_dict() for c in self.commands if c.status == "held"]
+        held_by_connection = self.held_by_connection
+        held_commands = self._all_held()
+        held_commands.sort(key=lambda c: c.seq)
+        held = [c.to_dict(self.connection_no) for c in held_commands]
+
         return {
             "mode": self.gate_mode,
             "holding": self.gate_mode != "direct",
             "armed_for_next": self.gate_mode == "armed",
             "actively_holding": self.gate_mode == "holding",
-            "pending_count": len(held),
-            "held_count": len(held),
+            "pending_count": len(held_commands),
+            "held_count": len(held_commands),
             "pending_commands": held,
             "held_commands": held,
+            "held_by_connection": {
+                str(no): sum(c.status == "held" for c in bucket)
+                for no, bucket in held_by_connection.items()
+            },
+            "old_connection_held_count": sum(
+                sum(c.status == "held" for c in bucket)
+                for no, bucket in held_by_connection.items()
+                if no != self.connection_no
+            ),
+            "performance_by_connection": {
+                str(no): count for no, count in sorted(self.performance_counts.items())
+            },
         }
 
     def release_gate(
@@ -647,34 +783,57 @@ class DrillEngine:
                 except (TypeError, ValueError):
                     raise EngineError(422, "invalid_limit", "limit 必须是正整数")
 
-            candidates = [
-                command
-                for command in self.commands
-                if command.status == "held"
-                and (requested_no is None or command.connection_no == requested_no)
-            ]
+            candidates: list[Command] = []
+            for connection_no, bucket in self.held_by_connection.items():
+                if requested_no is not None and connection_no != requested_no:
+                    continue
+                candidates.extend(c for c in bucket if c.status == "held")
             # Commands are appended in emission order, so this is original order.
             candidates.sort(key=lambda c: c.seq)
             selected = candidates if release_limit is None else candidates[:release_limit]
 
             delivered: list[dict[str, Any]] = []
             rejected: list[dict[str, Any]] = []
+            deferred: list[Command] = []
+
             for command in selected:
-                before_status = command.status
-                self._deliver(command)
-                record = command.to_dict()
-                if command.status == "effective":
-                    delivered.append(record)
-                else:
-                    if command.status == before_status:
+                if command.connection_no != self.connection_no:
+                    # Old-generation command that was carried across a
+                    # reconnect while still held.  Releasing it by name against
+                    # the new source is a stale rejection; while no source is
+                    # attached it simply waits for the next reconnect.
+                    if self.connected:
+                        self._drop_held(command)
                         command.status = "rejected_stale"
-                        command.detail = "放行时连接已不是该指令的原始连接"
-                    rejected.append(command.to_dict())
+                        command.detail = "旧连接仍暂扣的指令已点名放行，但新音源已连接，不能生效"
+                        rejected.append(command.to_dict(self.connection_no))
+                    else:
+                        deferred.append(command)
+                    continue
+
+                if not self.connected:
+                    # Still-valid command while the source is down: nothing can
+                    # be delivered, and the next reconnect decides via snapshot.
+                    # It stays queued (and keeps its "held" status) so a named
+                    # release after reconnecting can still show the fence.
+                    deferred.append(command)
+                    continue
+
+                self._deliver(command)
+                if command.status == "effective":
+                    delivered.append(command.to_dict(self.connection_no))
+                else:
+                    rejected.append(command.to_dict(self.connection_no))
+
+            if deferred:
+                self._event(
+                    "gate_release_deferred",
+                    f"{len(deferred)} 条指令暂缓放行：音源未连接，待重连快照统一处理",
+                    deferred_seqs=[c.seq for c in deferred],
+                )
 
             if keep_holding is False:
                 self.gate_mode = "direct"
-            elif keep_holding is True:
-                pass
             elif connection_id is None and release_limit is None:
                 # Main manual release of the whole queue opens the gate.  An
                 # explicit connection filter or batch limit is treated as a
@@ -710,27 +869,46 @@ class DrillEngine:
                 self._close_current_connection_record()
                 self.connected = False
                 self._event("source_disconnect", "音源已断开；弹奏状态和暂扣指令保留")
+            self.connection_revision += 1
             return self.source_state()
 
     def reconnect(self, restore: bool = True) -> dict[str, Any]:
         with self.lock:
+            commands_before = self.commands.records_read
+            connections_before = self.connections.records_read
             old_id = self.current_connection_id
             if self.connected:
                 self._close_current_connection_record()
             self.connected = False
             snapshot = self._open_connection(initial=False, restore=restore)
             # Commands that failed immediately while disconnected are superseded
-            # by the snapshot.  Explicitly held old commands remain releasable so
-            # callers can prove the connection fence rejects them.
-            for command in self.commands:
-                if command.status == "disconnected" and command.connection_no != self.connection_no:
-                    command.status = "superseded_reconnect"
-                    command.detail = "断开期间未暂扣的即时指令已被重连快照取代"
+            # by the snapshot.  Their stored status stays "disconnected"; the
+            # superseded_reconnect view is derived from the connection
+            # generation, so reconnect cost is independent of history size.
+            # A gate-held command that spans the reconnect also keeps "held" so
+            # an explicit release can demonstrate the stale fence, but it can
+            # never become effective.
+            superseded_count = self.pending_disconnected
+            # These are now superseded by the new generation; only commands
+            # that fail from now on count toward the next reconnect.
+            self.pending_disconnected = 0
+            self.connection_revision += 1
             return {
                 "ok": True,
                 "old_connection_id": old_id,
                 "connection_id": self.current_connection_id,
-                "snapshot_note_on": [c.to_dict() for c in snapshot],
+                "connection_revision": self.connection_revision,
+                "snapshot_note_on": [c.to_dict(self.connection_no) for c in snapshot],
+                "superseded_count": superseded_count,
+                "restore": restore,
+                "restored_pitches": [c.pitch for c in snapshot],
+                "reconnect_work": {
+                    "commands": len(self.commands),
+                    "connections": len(self.connections),
+                    "commands_scanned": self.commands.records_read - commands_before,
+                    "connections_scanned": self.connections.records_read - connections_before,
+                    "pitches_restored": len(snapshot),
+                },
                 "source": self.source_state(),
             }
 
@@ -740,10 +918,7 @@ class DrillEngine:
     def source_state(self) -> dict[str, Any]:
         with self.lock:
             pitches = self.synth.pitches() if self.synth else []
-            current = next(
-                (c for c in self.connections if c["connection_id"] == self.current_connection_id),
-                None,
-            )
+            current = self._current_connection_record
             return {
                 "connected": self.connected,
                 "connection_id": self.current_connection_id,
@@ -771,11 +946,19 @@ class DrillEngine:
         current_connection: bool = False,
     ) -> dict[str, Any]:
         with self.lock:
+            # Take the whole view under one lock acquisition and one connection
+            # revision.  The returned statuses are all computed for the same
+            # connection generation, so a query that overlaps a reconnect sees
+            # either the complete before-state or the complete after-state.
+            revision = self.connection_revision
+            connection_no = self.connection_no
+            current_connection_id = self.current_connection_id
+            source_connected = self.connected
             commands = list(self.commands)
             if effective_only:
                 commands = [c for c in commands if c.status == "effective"]
             if current_connection:
-                commands = [c for c in commands if c.connection_id == self.current_connection_id]
+                commands = [c for c in commands if c.connection_id == current_connection_id]
             elif connection_id is not None:
                 commands = [c for c in commands if c.connection_id == connection_id]
 
@@ -784,15 +967,29 @@ class DrillEngine:
             else:
                 commands.sort(key=lambda c: c.seq)
 
-            items = [c.to_dict() for c in commands]
-            effective_all = [c for c in self.commands if c.status == "effective"]
+            items = [c.to_dict(connection_no) for c in commands]
+            superseded_count = sum(
+                1
+                for item in items
+                if item["status"] == "superseded_reconnect"
+            )
             return {
                 "ok": True,
                 "count": len(items),
                 "commands": items,
                 "items": items,
-                "effective_count_all_connections": len(effective_all),
-                "current_connection_id": self.current_connection_id,
+                "effective_count_all_connections": sum(
+                    1 for c in self.commands if c.status == "effective"
+                ),
+                "current_connection_id": current_connection_id,
+                "current_connection_no": connection_no,
+                "connection_revision": revision,
+                "snapshot_status": {
+                    "connection_no": connection_no,
+                    "connection_id": current_connection_id,
+                    "superseded_reconnect_count": superseded_count,
+                    "source_connected": source_connected,
+                },
             }
 
     def list_events(self) -> dict[str, Any]:
@@ -816,9 +1013,14 @@ class DrillEngine:
                 "counts": {
                     "commands_total": len(self.commands),
                     "effective_commands": sum(c.status == "effective" for c in self.commands),
-                    "held_commands": sum(c.status == "held" for c in self.commands),
+                    "held_commands": len(self._all_held()),
                     "rejected_stale_commands": sum(c.status == "rejected_stale" for c in self.commands),
+                    "superseded_reconnect_commands": sum(
+                        c.visible_status(self.connection_no) == "superseded_reconnect"
+                        for c in self.commands
+                    ),
                 },
+                "connection_revision": self.connection_revision,
             }
 
 

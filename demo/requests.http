@@ -169,6 +169,45 @@ GET {{baseUrl}}/api/source/commands
 ### Include held/rejected/superseded commands for audit.
 GET {{baseUrl}}/api/source/commands?all=true
 
+### 5. Disconnect, keep playing, reconnect, then query commands.
+POST {{baseUrl}}/api/reset
+
+###
+POST {{baseUrl}}/api/keyboards/1/press
+Content-Type: application/json
+
+{ "note": 60 }
+
+###
+POST {{baseUrl}}/api/source/disconnect
+
+### These two are recorded as "disconnected" while the source is down.
+POST {{baseUrl}}/api/keyboards/1/press
+Content-Type: application/json
+
+{ "note": 64 }
+
+###
+POST {{baseUrl}}/api/keyboards/1/release
+Content-Type: application/json
+
+{ "note": 64 }
+
+### Right before reconnecting: seq 2/3 show disconnected.
+GET {{baseUrl}}/api/source/commands?all=true
+
+### Reconnect: restores only pitch 60, reports superseded_count and reconnect_work.
+POST {{baseUrl}}/api/source/reconnect
+Content-Type: application/json
+
+{ "restore": true }
+
+### Immediately after: seq 2/3 now show superseded_reconnect, same seq and created_at.
+GET {{baseUrl}}/api/source/commands?all=true
+
+### Default query still shows only effective commands.
+GET {{baseUrl}}/api/source/commands
+
 ### Full state and event log.
 GET {{baseUrl}}/api/state
 
